@@ -1,7 +1,10 @@
 package dev.oaktech.bv.tv.screens.user
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,8 +20,6 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
@@ -34,14 +35,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.focus.onFocusEvent
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
@@ -49,15 +50,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.tv.material3.Border
 import androidx.tv.material3.ClickableSurfaceDefaults
-import androidx.tv.material3.Icon
-import androidx.tv.material3.IconButton
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Surface
 import androidx.tv.material3.Text
 import coil.compose.AsyncImage
 import dev.oaktech.bv.R
-import dev.oaktech.bv.tv.component.LoadingTip
 import dev.oaktech.bv.tv.activities.video.UpInfoActivity
+import dev.oaktech.bv.tv.component.LoadingTip
+import dev.oaktech.bv.tv.component.search.SoftKeyboard
 import dev.oaktech.bv.tv.util.PinyinSearch
 import dev.oaktech.bv.ui.theme.BVTheme
 import dev.oaktech.bv.util.requestFocus
@@ -74,7 +74,9 @@ fun FollowScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val defaultFocusRequester = remember { FocusRequester() }
-    val keyboardController = LocalSoftwareKeyboardController.current
+    val keyboardFirstKeyFocusRequester = remember { FocusRequester() }
+
+    var keyboardVisible by remember { mutableStateOf(false) }
 
     var currentIndex by remember { mutableIntStateOf(0) }
     var keyword by remember { mutableStateOf("") }
@@ -121,87 +123,129 @@ fun FollowScreen(
     }
 
     LaunchedEffect(followViewModel.updating) {
-        if (!followViewModel.updating && keyword.isEmpty()) {
+        if (!followViewModel.updating && keyword.isEmpty() && !keyboardVisible) {
             defaultFocusRequester.requestFocus(scope)
         }
     }
 
-    Scaffold(
-        modifier = modifier,
-        topBar = {
-            Box(
-                modifier = Modifier.padding(
-                    start = 48.dp,
-                    top = 24.dp,
-                    bottom = 8.dp,
-                    end = 48.dp
-                )
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = stringResource(R.string.user_homepage_follow),
-                        fontSize = titleFontSize.sp
+    fun closeKeyboard() {
+        keyboardVisible = false
+    }
+
+    // 键盘弹出期间拦截返回键：关闭键盘并把焦点交回 UP 主列表
+    BackHandler(enabled = keyboardVisible) {
+        closeKeyboard()
+        defaultFocusRequester.requestFocus(scope)
+    }
+
+    Box(modifier = modifier.fillMaxSize()) {
+        Scaffold(
+            topBar = {
+                Box(
+                    modifier = Modifier.padding(
+                        start = 48.dp,
+                        top = 24.dp,
+                        bottom = 8.dp,
+                        end = 48.dp
                     )
+                ) {
                     Row(
+                        modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(16.dp)
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        OutlinedTextField(
-                            modifier = Modifier
-                                .width(360.dp)
-                                .onFocusEvent {
-                                    if (it.isFocused) keyboardController?.show()
-                                    else keyboardController?.hide()
-                                },
-                            value = keyword,
-                            onValueChange = { keyword = it },
-                            singleLine = true,
-                            placeholder = {
-                                Text(
-                                    text = stringResource(R.string.follow_search_hint),
-                                    style = MaterialTheme.typography.bodyLarge
-                                )
-                            },
-                            trailingIcon = if (keyword.isNotEmpty()) {
-                                {
-                                    IconButton(onClick = { keyword = "" }) {
-                                        Icon(
-                                            imageVector = Icons.Filled.Close,
-                                            contentDescription = stringResource(R.string.search_input_soft_keybord_clear)
-                                        )
-                                    }
-                                }
-                            } else null,
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = MaterialTheme.colorScheme.inverseSurface,
-                                cursorColor = MaterialTheme.colorScheme.inverseSurface
-                            )
-                        )
                         Text(
-                            text = stringResource(
-                                R.string.load_data_count,
-                                filteredUsers.size
-                            ),
-                            color = Color.White.copy(alpha = 0.6f)
+                            text = stringResource(R.string.user_homepage_follow),
+                            fontSize = titleFontSize.sp
                         )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(16.dp)
+                        ) {
+                            // 与首页搜索一致：输入框只显示文本，输入全部走自定义软键盘，
+                            // 不请求系统 IME。只有输入框获得焦点时才弹出软键盘；
+                            // 弹出后禁用输入框焦点，方向键被锁在软键盘内，返回键负责关闭。
+                            OutlinedTextField(
+                                modifier = Modifier
+                                    .width(360.dp)
+                                    .focusProperties { canFocus = !keyboardVisible }
+                                    .onFocusChanged {
+                                        if (it.isFocused && !keyboardVisible) {
+                                            keyboardVisible = true
+                                        }
+                                    },
+                                value = keyword,
+                                onValueChange = { keyword = it },
+                                readOnly = true,
+                                singleLine = true,
+                                placeholder = {
+                                    Text(
+                                        text = stringResource(R.string.follow_search_hint),
+                                        style = MaterialTheme.typography.bodyLarge
+                                    )
+                                },
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = MaterialTheme.colorScheme.inverseSurface,
+                                    cursorColor = MaterialTheme.colorScheme.inverseSurface
+                                )
+                            )
+                            Text(
+                                text = stringResource(
+                                    R.string.load_data_count,
+                                    filteredUsers.size
+                                ),
+                                color = Color.White.copy(alpha = 0.6f)
+                            )
+                        }
                     }
                 }
             }
-        }
-    ) { innerPadding ->
-        LazyVerticalGrid(
-            modifier = Modifier.padding(innerPadding),
-            columns = GridCells.Fixed(3),
-            contentPadding = PaddingValues(24.dp),
-            verticalArrangement = Arrangement.spacedBy(18.dp),
-            horizontalArrangement = Arrangement.spacedBy(20.dp)
-        ) {
-            if (!followViewModel.updating) {
-                if (filteredUsers.isEmpty()) {
+        ) { innerPadding ->
+            LazyVerticalGrid(
+                modifier = Modifier.padding(innerPadding),
+                columns = GridCells.Fixed(3),
+                contentPadding = PaddingValues(24.dp),
+                verticalArrangement = Arrangement.spacedBy(18.dp),
+                horizontalArrangement = Arrangement.spacedBy(20.dp)
+            ) {
+                if (!followViewModel.updating) {
+                    if (filteredUsers.isEmpty()) {
+                        item(
+                            span = { GridItemSpan(3) }
+                        ) {
+                            Box(
+                                modifier = Modifier.fillMaxSize(),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(text = stringResource(R.string.follow_search_empty))
+                            }
+                        }
+                    } else {
+                        itemsIndexed(items = filteredUsers) { index, up ->
+                            val upCardModifier =
+                                if (index == 0) Modifier.focusRequester(defaultFocusRequester) else Modifier
+                            UpCard(
+                                modifier = upCardModifier,
+                                face = up.avatar,
+                                sign = up.sign,
+                                username = up.name,
+                                // 用 Surface 的 enabled 而非 focusProperties：后者会被 tv.material3
+                                // Surface 内部的 clickable 覆盖，导致方向键仍能跳到列表。
+                                enabled = !keyboardVisible,
+                                onFocusChange = {
+                                    if (it) currentIndex = index
+                                },
+                                onClick = {
+                                    UpInfoActivity.actionStart(
+                                        context = context,
+                                        mid = up.mid,
+                                        name = up.name
+                                    )
+                                }
+                            )
+                        }
+                    }
+                } else {
                     item(
                         span = { GridItemSpan(3) }
                     ) {
@@ -209,42 +253,51 @@ fun FollowScreen(
                             modifier = Modifier.fillMaxSize(),
                             contentAlignment = Alignment.Center
                         ) {
-                            Text(text = stringResource(R.string.follow_search_empty))
+                            LoadingTip()
                         }
                     }
-                } else {
-                    itemsIndexed(items = filteredUsers) { index, up ->
-                        val upCardModifier =
-                            if (index == 0) Modifier.focusRequester(defaultFocusRequester) else Modifier
-                        UpCard(
-                            modifier = upCardModifier,
-                            face = up.avatar,
-                            sign = up.sign,
-                            username = up.name,
-                            onFocusChange = {
-                                if (it) currentIndex = index
-                            },
-                            onClick = {
-                                UpInfoActivity.actionStart(
-                                    context = context,
-                                    mid = up.mid,
-                                    name = up.name
-                                )
-                            }
-                        )
-                    }
                 }
-            } else {
-                item(
-                    span = { GridItemSpan(3) }
-                ) {
-                    Box(
-                        modifier = Modifier.fillMaxSize(),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        LoadingTip()
-                    }
+            }
+        }
+
+        if (keyboardVisible) {
+            // 不透明浮层：避免键盘与下方 UP 主列表视觉混在一起
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 96.dp, end = 48.dp)
+                    .shadow(elevation = 12.dp, shape = MaterialTheme.shapes.large)
+                    .background(
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        shape = MaterialTheme.shapes.large
+                    )
+                    .border(
+                        width = 1.dp,
+                        color = Color.White.copy(alpha = 0.15f),
+                        shape = MaterialTheme.shapes.large
+                    )
+                    .padding(12.dp)
+            ) {
+                // 键盘出现后聚焦首键：suspend 版会等按键挂载完成再请求，
+                // 键盘显示期间列表与搜索框均已禁用焦点，D-pad 只能在键盘内移动。
+                LaunchedEffect(Unit) {
+                    keyboardFirstKeyFocusRequester.requestFocus()
                 }
+                SoftKeyboard(
+                    firstButtonFocusRequester = keyboardFirstKeyFocusRequester,
+                    showSearchWithProxy = false,
+                    enableSearchWithProxy = false,
+                    onClick = { keyword += it },
+                    onClear = { keyword = "" },
+                    onDelete = {
+                        if (keyword.isNotEmpty()) keyword = keyword.dropLast(1)
+                    },
+                    onSearch = {
+                        closeKeyboard()
+                        defaultFocusRequester.requestFocus(scope)
+                    },
+                    onEnableSearchWithProxyChange = {}
+                )
             }
         }
     }
@@ -258,12 +311,14 @@ fun UpCard(
     username: String,
     onFocusChange: (hasFocus: Boolean) -> Unit,
     onClick: () -> Unit,
-    onLongClick: () -> Unit = {}
+    onLongClick: () -> Unit = {},
+    enabled: Boolean = true
 ) {
     Surface(
         modifier = modifier
             .onFocusChanged { onFocusChange(it.hasFocus) }
             .size(280.dp, 80.dp),
+        enabled = enabled,
         colors = ClickableSurfaceDefaults.colors(
             containerColor = MaterialTheme.colorScheme.surface,
             focusedContainerColor = MaterialTheme.colorScheme.surface,
