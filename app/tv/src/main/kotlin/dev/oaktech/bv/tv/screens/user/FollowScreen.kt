@@ -63,6 +63,7 @@ import dev.oaktech.bv.ui.theme.BVTheme
 import dev.oaktech.bv.util.requestFocus
 import dev.oaktech.bv.viewmodel.user.FollowViewModel
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.koin.androidx.compose.koinViewModel
 
@@ -122,14 +123,29 @@ fun FollowScreen(
         }
     }
 
-    LaunchedEffect(followViewModel.updating) {
-        if (!followViewModel.updating && keyword.isEmpty() && !keyboardVisible) {
-            defaultFocusRequester.requestFocus(scope)
-        }
-    }
-
     fun closeKeyboard() {
         keyboardVisible = false
+    }
+
+    // 数据就绪后把焦点交给第一个 UP 主。
+    //
+    // 原先用 `defaultFocusRequester.requestFocus(scope)`（内部跑在 Dispatchers.Default，
+    // 且只重试一次）：触发时 LazyVerticalGrid 的首项往往还没被组合出来
+    // （懒列表在 measure 阶段才组合子项），请求直接失败 → 焦点留在顶栏搜索框
+    // （还会连带弹出软键盘），需要再按一次方向键才能进列表。
+    // 这里改为在主线程（LaunchedEffect 默认）重试请求，成功即停。
+    LaunchedEffect(followViewModel.updating, filteredUsers.size) {
+        if (followViewModel.updating || filteredUsers.isEmpty()) return@LaunchedEffect
+        // 有搜索关键词时不动焦点，否则输入过程中会被反复抢回列表首项
+        if (keyword.isNotEmpty()) return@LaunchedEffect
+        // 若搜索框已经抢到焦点并弹出了软键盘，先收起，避免挡住列表
+        closeKeyboard()
+        repeat(10) {
+            if (runCatching { defaultFocusRequester.requestFocus() }.isSuccess) {
+                return@LaunchedEffect
+            }
+            delay(50)
+        }
     }
 
     // 键盘弹出期间拦截返回键：关闭键盘并把焦点交回 UP 主列表
@@ -168,7 +184,12 @@ fun FollowScreen(
                             OutlinedTextField(
                                 modifier = Modifier
                                     .width(360.dp)
-                                    .focusProperties { canFocus = !keyboardVisible }
+                                    // 数据未就绪时让搜索框不可聚焦：否则窗口拿到焦点后会先落到它身上，
+                                    // 直接弹出软键盘并挡住列表，此时列表卡片还是 enabled=false，
+                                    // 首项聚焦请求会静默失败。加载完成后才允许聚焦搜索框。
+                                    .focusProperties {
+                                        canFocus = !keyboardVisible && !followViewModel.updating
+                                    }
                                     .onFocusChanged {
                                         if (it.isFocused && !keyboardVisible) {
                                             keyboardVisible = true

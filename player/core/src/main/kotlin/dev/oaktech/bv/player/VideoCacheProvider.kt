@@ -51,6 +51,20 @@ object VideoCacheProvider {
      * 单线程预取执行器上调用可保证与预取任务串行，避免与正在写入的片段冲突。
      */
     fun clear(context: Context) {
+        clearExcept(context, emptySet())
+    }
+
+    /**
+     * 清理缓存中**不属于 [keepKeys]** 的片段。
+     *
+     * 清空动作是异步投递到预取线程的，而新视频的播放写入发生在 ExoPlayer 的加载线程：
+     * 若清理晚于首段写入，纯清空会把新视频刚下载的片段删掉（命中率抖动、白下载）。
+     * 因此改为按"稳定 key"白名单保留当前视频（视频轨 + 音频轨候选）的片段，
+     * 只淘汰上一个视频的残留 —— 既保持"只缓存当前视频"的产品语义，又不受执行顺序影响。
+     *
+     * [keepKeys] 必须与写入时的 CacheKeyFactory 规则一致（见 ExoMediaPlayer.StableCacheKeyFactory）。
+     */
+    fun clearExcept(context: Context, keepKeys: Set<String>) {
         val cache = get(context)
         val keys = try {
             cache.keys.toList()
@@ -58,6 +72,7 @@ object VideoCacheProvider {
             emptyList()
         }
         for (key in keys) {
+            if (keepKeys.isNotEmpty() && key in keepKeys) continue
             try {
                 cache.removeResource(key)
             } catch (_: Exception) {

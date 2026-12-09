@@ -83,10 +83,25 @@ class VideoPlayerV3Activity : ComponentActivity() {
     override fun onDestroy() {
         super.onDestroy()
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        // 播放器/弹幕实例由这里统一释放（组件内不再自己 release）。
+        // 配置变更（如投屏/分辨率切换导致重建）时 ViewModel 与实例仍要复用，不能释放。
+        if (isChangingConfigurations) return
+        // 只释放、不置空 State：videoPlayer 是 mutableStateOf 且界面用 !! 读取，
+        // 置空会触发重组并可能 NPE；Activity 退出时 ViewModel 一并销毁，不会复用已释放实例。
+        playerViewModel.videoPlayer?.release()
+        playerViewModel.danmakuPlayer?.release()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        playerViewModel.videoPlayer?.setHostInBackground(false)
     }
 
     override fun onPause() {
         super.onPause()
+        // Activity.onPause 属于生命周期行为（切后台/锁屏），不是播放器 UI 的暂停按钮：
+        // 先标记后台再 pause()，避免暂停动作触发磁盘预取。
+        playerViewModel.videoPlayer?.setHostInBackground(true)
         playerViewModel.videoPlayer?.pause()
         playerViewModel.danmakuPlayer?.pause()
     }

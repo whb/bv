@@ -321,7 +321,9 @@ fun BvPlayer(
         override fun onError(error: Exception) {
             logger.info { "onError: $error" }
             isError = true
-            exception = error.cause as Exception?
+            // cause 可能不是 Exception（如 OutOfMemoryError 等 Error），
+            // 直接强转会抛 ClassCastException，在主线程制造二次崩溃。
+            exception = (error.cause as? Exception) ?: error
         }
 
         override fun onReady() {
@@ -503,12 +505,9 @@ fun BvPlayer(
         }
     }
 
-    DisposableEffect(Unit) {
-        onDispose {
-            videoPlayer.release()
-        }
-    }
-
+    // 播放器实例由 Host Activity 在真正退出页面时统一释放（见 VideoPlayerV3Activity.onDestroy）。
+    // 组件销毁只代表页面视图离开，不代表播放器生命周期结束；在这里 release 会造成
+    // 与 Activity/BvVideoPlayer 的重复释放，且窗口期内容易踩到已释放实例。
     DisposableEffect(Unit) {
         clockRefreshTimer = countDownTimer(
             millisInFuture = Long.MAX_VALUE,

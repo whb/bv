@@ -95,6 +95,14 @@ class ExoMediaPlayer(
     @Volatile
     private var firstFrameRendered = false
 
+    /**
+     * 宿主页面是否处于后台（Activity.onStop 之后、onStart 之前）。
+     * 后台时的 pause() 多为生命周期行为（锁屏/切应用），不应启动磁盘预取：
+     * 否则一退到后台就以数 MB/s 持续下载，白耗流量与电量。
+     */
+    @Volatile
+    private var hostInBackground = false
+
     private val analyticsListener = object : AnalyticsListener {
         override fun onRenderedFirstFrame(
             eventTime: AnalyticsListener.EventTime,
@@ -280,8 +288,11 @@ class ExoMediaPlayer(
                 BUFFER_FOR_PLAYBACK_MS,
                 BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS
             )
-            // 优先按时间维度缓冲，弱网下更快攒够可播放时长，减少卡顿
-            .setPrioritizeTimeOverSizeThresholds(true)
+            // 以**字节上限**为准，而不是时间阈值优先。
+            // 时间优先（true）会让 60s 缓冲无视 TARGET_BUFFER_BYTES_CAP：4K/高码率下
+            // 60s 样本远超上限，且样本缓冲分配在 Java 堆上 → 直接 OOM（历史 bugreport 已出现）。
+            // 字节优先时，时间阈值只是"最多缓冲多少"，实际由堆安全上限截断。
+            .setPrioritizeTimeOverSizeThresholds(false)
             // 缓冲字节上限改为基于进程堆上限动态计算（见 TARGET_BUFFER_BYTES_CAP 说明），
             // 仅在内存维度兜底，避免低堆设备（如模拟器 192MB）把样本缓冲撑爆导致 OOM；
             // 普通/大码流仍由时间上限（MIN/MAX_BUFFER_MS）主导可播放时长。
@@ -359,16 +370,21 @@ class ExoMediaPlayer(
         // 新视频尚未出画面：在首帧渲染前不再允许触发预取写入
         firstFrameRendered = false
         val normalizedVideoUrls = videoUrls.filter { it.isNotBlank() }.distinct()
+        val normalizedAudioUrls = audioUrls.filter { it.isNotBlank() }.distinct()
         val cacheIdentity = normalizedVideoUrls.firstOrNull()
             ?.let { StableCacheKeyFactory.keyFor(Uri.parse(it)) } ?: ""
         if (cacheIdentity != currentCacheIdentity) {
             currentCacheIdentity = cacheIdentity
             // 清空排在预取线程上执行（与预取任务天然串行），既不阻塞主线程也不抢用户输入。
-            clearCacheAsync()
+            // 传白名单：只淘汰上一个视频的残留，保留本次视频所有候选地址的片段。
+            // 这样即便清理晚于新视频首段写入，也不会把刚下载的内容删掉。
+            val keepKeys = (normalizedVideoUrls + normalizedAudioUrls)
+                .mapTo(HashSet()) { StableCacheKeyFactory.keyFor(Uri.parse(it)) }
+            clearCacheAsync(keepKeys)
         }
         synchronized(cdnLock) {
             lastVideoUrls = normalizedVideoUrls
-            lastAudioUrls = audioUrls.filter { it.isNotBlank() }.distinct()
+            lastAudioUrls = normalizedAudioUrls
             lastVideoUrl = lastVideoUrls.firstOrNull()
             lastAudioUrl = lastAudioUrls.firstOrNull()
             // 新视频的 CDN 健康状态独立计算
@@ -379,12 +395,15 @@ class ExoMediaPlayer(
         mMediaSource = buildMediaSource(lastVideoUrls, lastAudioUrls)
     }
 
-    /** 异步清空磁盘缓存：post 到单线程预取执行器，保证“先清空、后预取”的顺序 */
-    private fun clearCacheAsync() {
+    /**
+     * 异步清空磁盘缓存中除 [keepKeys] 之外的片段：
+     * post 到单线程预取执行器，保证“先清空、后预取”的顺序，也不占用主线程。
+     */
+    private fun clearCacheAsync(keepKeys: Set<String>) {
         try {
             prefetchExecutor.execute {
                 try {
-                    VideoCacheProvider.clear(context)
+                    VideoCacheProvider.clearExcept(context, keepKeys)
                 } catch (_: Exception) {
                     // 清理失败不影响播放，残留片段由 LRU 上限兜底
                 }
@@ -532,8 +551,20 @@ class ExoMediaPlayer(
 
     override fun pause() {
         mPlayer?.pause()
-        // 暂停时启动预取：把后续视频段盘，恢复播放时更抗网络抖动
-        startPrefetch()
+        // 用户主动暂停才预取；生命周期暂停（切后台/锁屏）不预取，见 setHostInBackground
+        if (!hostInBackground) startPrefetch()
+    }
+
+    override fun setHostInBackground(inBackground: Boolean) {
+        hostInBackground = inBackground
+        if (inBackground) {
+            // 后台不再写盘：立刻停掉正在跑的预取（CacheWriter 会阻塞在当前 read 上）
+            mainHandler.removeCallbacks(prefetchRestart)
+            cancelPrefetch()
+        } else if (mPlayer?.playWhenReady == false) {
+            // 回到前台且仍处于暂停：恢复"暂停即预取"的语义
+            startPrefetch()
+        }
     }
 
     override fun stop() {
@@ -630,6 +661,8 @@ class ExoMediaPlayer(
     @OptIn(UnstableApi::class)
     private fun startPrefetch() {
         if (cacheStateInternal == VideoPlayerCacheState.Caching) return
+        // 后台/锁屏时一律不预取（含跳转后延迟重启这条路径）
+        if (hostInBackground) return
         // 尚未出画面时的 pause()（初始化、切清晰度/编码的中间态）不预取，避免刚打开就写盘
         if (!firstFrameRendered) return
         val videoUrl = lastVideoUrl ?: return
@@ -998,12 +1031,26 @@ private class CdnFailoverDataSource(
         // 否则连续 seek 会让候选游标累积到末尾，后续每次打开都直接报 All CDN candidates failed。
         attemptedUrls.clear()
         currentUrl = null
+        failoverRounds = 0
+        // 先上报 initializing 再真正建连：BaseDataSource 契约是
+        // transferInitializing → transferStarted；旧实现先建连再上报，
+        // 会让分析器的传输事件与实际连接错位（带宽/耗时统计偏差）。
+        transferInitializing(dataSpec)
         val openedSource = connectNext(dataSpec)
         upstream = openedSource.source
-        transferInitializing(dataSpec)
         transferStarted(dataSpec)
         opened = true
         return openedSource.length
+    }
+
+    /** 本次 open 内已用掉的"整轮重试"次数：避免候选耗尽后无限重试 */
+    private var failoverRounds = 0
+
+    private companion object {
+        /** 一次 open 内允许的整轮重试次数（候选全部失败后再整体重来一轮） */
+        const val MAX_FAILOVER_ROUNDS = 1
+        /** 整轮重试前的退避，给偶发断流/CDN 抖动一点恢复时间（在加载线程上阻塞） */
+        const val FAILOVER_RETRY_BACKOFF_MS = 300L
     }
 
     private var connectedSpec: DataSpec? = null
@@ -1043,7 +1090,20 @@ private class CdnFailoverDataSource(
                 }
                 upstream = null
                 // 把读取异常作为 cause 传入：没有备用节点时仍能报出真实网络错误
-                val replacement = connectNext(resumeSpec, error)
+                val replacement = try {
+                    connectNext(resumeSpec, error)
+                } catch (retryError: IOException) {
+                    // 所有候选在本轮都失败了：单节点视频（无 backUrl）尤其常见。
+                    // 给一次"整轮重试"（带退避），避免一次偶发断流就直接把
+                    // "All CDN candidates failed" 抛给 ExoPlayer（它只能整体重建媒体源）。
+                    // 已失败节点已通过 onCandidateFailed 降优先级，清空尝试记录后重来即可。
+                    if (closed || failoverRounds >= MAX_FAILOVER_ROUNDS) throw retryError
+                    failoverRounds++
+                    attemptedUrls.clear()
+                    Thread.sleep(FAILOVER_RETRY_BACKOFF_MS)
+                    if (closed) throw retryError
+                    connectNext(resumeSpec, error)
+                }
                 if (closed) {
                     runCatching { replacement.source.close() }
                     throw error

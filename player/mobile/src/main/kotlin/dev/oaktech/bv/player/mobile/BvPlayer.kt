@@ -206,7 +206,9 @@ fun BvPlayer(
         override fun onError(error: Exception) {
             println("onError: $error")
             isError = true
-            exception = error.cause as Exception?
+            // cause 可能不是 Exception（如 OutOfMemoryError 等 Error），
+            // 直接强转会抛 ClassCastException，在主线程制造二次崩溃。
+            exception = (error.cause as? Exception) ?: error
         }
 
         override fun onReady() {

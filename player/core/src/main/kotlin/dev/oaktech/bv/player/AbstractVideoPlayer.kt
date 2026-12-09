@@ -37,6 +37,15 @@ abstract class AbstractVideoPlayer {
     /** 暂停 */
     abstract fun pause()
 
+    /**
+     * 宿主页面前后台切换通知（Activity.onStart / onStop）。
+     *
+     * 区分「用户主动暂停」与「生命周期导致的暂停」：后者发生在锁屏、切后台、
+     * 系统回收等场景，不应触发磁盘预取（会以数 MB/s 在后台耗流量/耗电）。
+     * 默认空实现，兼容不关心该语义的播放器实现。
+     */
+    open fun setHostInBackground(inBackground: Boolean) = Unit
+
     /** 停止 */
     abstract fun stop()
 

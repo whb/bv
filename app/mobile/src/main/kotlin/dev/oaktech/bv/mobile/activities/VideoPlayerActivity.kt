@@ -74,6 +74,8 @@ class VideoPlayerActivity : ComponentActivity() {
     }
 
     private fun initVideoPlayer() {
+        // 旋转/配置变更后 ViewModel 与播放器实例会被保留并复用：
+        // 此时既不能重建（会丢播放进度），也不能重复 parseIntent（会二次 loadPlayUrl）。
         if (playerViewModel.videoPlayer != null) return
         logger.fInfo { "initVideoPlayer" }
         val options = VideoPlayerOptions(
@@ -153,11 +155,28 @@ class VideoPlayerActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        // 旋转等配置变更时 ViewModel 存活、播放器要继续用：绝不能释放。
+        // 只有真正退出页面才释放，并把引用置空——否则新 Activity 会复用"已释放实例"，
+        // prepare() 落在 null 上静默失效，表现为黑屏/无声。
+        if (isChangingConfigurations) return
+        // 注意：这里只释放、不把 State 置空。videoPlayer 是 mutableStateOf，
+        // 界面用 !! 读取；置空会触发重组并可能 NPE。Activity 真正退出时
+        // ViewModel 随之销毁，不存在"复用已释放实例"的窗口。释放本身是幂等的。
         playerViewModel.videoPlayer?.release()
+        playerViewModel.danmakuPlayer?.release()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // 回到前台：恢复"暂停即预取"的语义（真正处于暂停时由播放器自行启动）
+        playerViewModel.videoPlayer?.setHostInBackground(false)
     }
 
     override fun onPause() {
         super.onPause()
+        // Activity.onPause 只会由生命周期触发（切后台/锁屏/跳转），不是播放器 UI 的暂停按钮。
+        // 必须先标记后台再 pause()，否则 pause() 内部会立刻启动磁盘预取。
+        playerViewModel.videoPlayer?.setHostInBackground(true)
         playerViewModel.videoPlayer?.pause()
         playerViewModel.danmakuPlayer?.pause()
     }
