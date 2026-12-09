@@ -438,7 +438,7 @@ class VideoPlayerV3ViewModel(
                 }
             }
         }
-        var videoUrl = videoItem?.baseUrl ?: playData!!.dashVideos.first().baseUrl
+        val videoUrl = videoItem?.baseUrl ?: playData!!.dashVideos.first().baseUrl
         val videoUrls = mutableListOf<String?>()
         videoUrls.add(videoItem?.baseUrl)
         videoUrls.addAll(videoItem?.backUrl ?: emptyList())
@@ -447,7 +447,7 @@ class VideoPlayerV3ViewModel(
             ?: playData!!.dolby.takeIf { it?.codecId == audio.code }
             ?: playData!!.flac.takeIf { it?.codecId == audio.code }
             ?: playData!!.dashAudios.minByOrNull { it.codecId }
-        var audioUrl = audioItem?.baseUrl ?: playData!!.dashAudios.first().baseUrl
+        val audioUrl = audioItem?.baseUrl ?: playData!!.dashAudios.first().baseUrl
         val audioUrls = mutableListOf<String?>()
         audioUrls.add(audioItem?.baseUrl)
         audioUrls.addAll(audioItem?.backUrl ?: emptyList())
@@ -456,17 +456,31 @@ class VideoPlayerV3ViewModel(
         logger.fInfo { "all audio hosts: ${audioUrls.map { with(URI(it)) { "$scheme://$authority" } }}" }
 
         //replace cdn
-        if (Prefs.enableProxy && proxyArea != ProxyArea.MainLand) {
-            videoUrl = videoUrl.replaceUrlDomainWithAliCdn()
-            audioUrl = audioUrl.replaceUrlDomainWithAliCdn()
+        // 生成主/备候选列表：第一项是当前策略选出的主地址，其余为可切换的备用 CDN。
+        val selectedVideoUrl = if (Prefs.enableProxy && proxyArea != ProxyArea.MainLand) {
+            videoUrl.replaceUrlDomainWithAliCdn()
         } else {
             // 如果未通过网络代理获得播放地址，才判断是否应该替换为官方 cdn
-            videoUrl = selectOfficialCdnUrl(videoUrls.filterNotNull())
-            audioUrl = selectOfficialCdnUrl(audioUrls.filterNotNull())
+            selectOfficialCdnUrl(videoUrls.filterNotNull())
         }
+        val selectedAudioUrl = if (Prefs.enableProxy && proxyArea != ProxyArea.MainLand) {
+            audioUrl.replaceUrlDomainWithAliCdn()
+        } else {
+            selectOfficialCdnUrl(audioUrls.filterNotNull())
+        }
+        // 先统一映射再整体去重：主地址可能已被 selectOfficialCdnUrl 过滤或代理replace，
+        // 若只在原列表上 filter != selected 再去重，被替换的那条会映射回主地址重复入列。
+        val orderedVideoUrls = (listOf(selectedVideoUrl) +
+                videoUrls.filterNotNull().map { it.replaceUrlDomainWithAliCdn() })
+            .distinct()
+        val orderedAudioUrls = (listOf(selectedAudioUrl) +
+                audioUrls.filterNotNull().map { it.replaceUrlDomainWithAliCdn() })
+            .distinct()
 
-        addLogs("video host: ${with(URI(videoUrl)) { "$scheme://$authority" }}")
-        addLogs("audio host: ${with(URI(audioUrl)) { "$scheme://$authority" }}")
+        addLogs("video host: ${with(URI(selectedVideoUrl)) { "$scheme://$authority" }}")
+        addLogs("audio host: ${with(URI(selectedAudioUrl)) { "$scheme://$authority" }}")
+        logger.fInfo { "video cdn candidates: ${orderedVideoUrls.map { with(URI(it)) { authority } }}" }
+        logger.fInfo { "audio cdn candidates: ${orderedAudioUrls.map { with(URI(it)) { authority } }}" }
 
         logger.fInfo { "Select audio: $audioItem" }
         addLogs("音频编码：${(Audio.fromCode(audioItem?.codecId ?: 0))?.getDisplayName(BVApp.context) ?: "未知"}")
@@ -474,9 +488,9 @@ class VideoPlayerV3ViewModel(
         withContext(Dispatchers.Main) {
             currentVideoHeight = videoItem?.height ?: 0
             currentVideoWidth = videoItem?.width ?: 0
-            logger.info { "Video url: $videoUrl" }
-            logger.info { "Audio url: $audioUrl" }
-            videoPlayer!!.playUrl(videoUrl, audioUrl)
+            logger.info { "Video url: $selectedVideoUrl" }
+            logger.info { "Audio url: $selectedAudioUrl" }
+            videoPlayer!!.playUrls(orderedVideoUrls, orderedAudioUrls)
             videoPlayer!!.prepare()
             showBuffering = true
         }

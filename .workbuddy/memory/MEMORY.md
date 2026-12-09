@@ -9,7 +9,7 @@
 - ⚠️ 运行依赖：`whb/bv-libs`（VLC 原生库 release 检查）与 `whb/bv-blacklist`（黑名单数据）需用户自行建仓，否则 VLC 自动下载与黑名单功能在运行时失败。
 
 ## 构建与发布
-- 编译：`JAVA_HOME` 指向 JDK21（`/d/devel/jdk-21.0.12.1+1`，Temurin；注意 `~/.workbuddy/binaries/build-tools/...` 这个路径**不存在**，别再用）。
+- 编译：`JAVA_HOME` 由环境预置为 `C:\devel\jdk-21.0.12.101-hotspot`（JDK21 Temurin），**不要手动覆盖**。旧记录 `/d/devel/jdk-21.0.12.1+1` 已失效，手动设置会让 Gradle 报 invalid directory；`~/.workbuddy/binaries/build-tools/...` 同样不存在。
 - **打包架构逻辑（`app/build.gradle.kts`，2026-10-19 重写）**：
   - flavor `default` 含 VLC，`lite` 剔除 VLC（release + debug 都剔）；二者仅 VLC 这 3 个 `.so`（libvlc/libc++_shared/libvlcjni）不同。
   - 架构集合：非 release（debug 等）默认**全部 4 种**（x86_64/x86/arm64-v8a/armeabi-v7a）；`release` 默认仅 **arm64-v8a**；`release` 加 `-PdualAbi=true` 时为 **arm64-v8a + armeabi-v7a**。
@@ -24,3 +24,4 @@
 
 ## 已知坑与修复
 - **Compose 1.8 + R8 + Android 9 闪退（已修复 2026-10-19）**：release 包在 Android 9 设备（雷鸟）draw 阶段崩 `IllegalStateException: LayoutNode should be attached to an owner`。根因：Compose 1.8 将 `ViewLayerContainer` 移至 `androidx.compose.ui.graphics.layer.view`，但 consumer proguard 规则仍 keep 旧包名，R8 删除 framework hidden API `dispatchGetDisplayList()` 的 override。修复：`app/proguard-rules.pro` 已加 keep 规则。若再遇类似"debug 稳 release 崩"的 Compose 内部 ISE，先反混淆（retrace + mapping）再对照 issuetracker。
+- **播放链路 3 个高优先级修复（2026-12-09，`ExoMediaPlayer.kt`）**：① 错误自愈改调自身 `prepare()`，重调度 AV1 首帧检测并重置 `av1FirstFrameRendered`/`firstFrameRendered`；② `CdnFailoverDataSource.read()` 改 while 循环切源，备用源再失败继续尝试下一候选；③ `read()` 成功读取后调 `bytesTransferred(read)`，切源后的字节计入本次传输统计。5 个中优先级问题同日一并修复（稳定缓存 key `StableCacheKeyFactory`、自愈计数 5s 防抖、预取 CDN failover、`reset()` 委托 `stop()`、orderedUrls 去重）。`:player:core` 与 `:app:shared` 编译均通过。

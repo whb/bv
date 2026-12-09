@@ -18,6 +18,16 @@ abstract class AbstractVideoPlayer {
     /** 设置播放地址 */
     abstract fun playUrl(videoUrl: String? = null, audioUrl: String? = null)
 
+    /**
+     * 设置主/备播放地址。
+     *
+     * 默认实现兼容只支持单地址的播放器；支持 CDN failover 的实现应覆盖此方法，
+     * 在当前地址连接失败或读取中断时切换到备用地址。
+     */
+    open fun playUrls(videoUrls: List<String>, audioUrls: List<String>) {
+        playUrl(videoUrls.firstOrNull(), audioUrls.firstOrNull())
+    }
+
     /** 准备开始播放 */
     abstract fun prepare()
 

@@ -29,6 +29,7 @@ import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.extractor.ExtractorsFactory
 import dev.oaktech.bv.player.AbstractVideoPlayer
 import dev.oaktech.bv.player.OkHttpUtil
 import dev.oaktech.bv.player.VideoCacheProvider
@@ -59,12 +60,22 @@ class ExoMediaPlayer(
     private val mainScope = CoroutineScope(Dispatchers.Main.immediate)
 
     /** 最近一次播放的 URL，用于错误自愈时重建媒体源（MediaSource 不可重复 prepare） */
+    @Volatile
     private var lastVideoUrl: String? = null
+    @Volatile
     private var lastAudioUrl: String? = null
+    /** 主/备 CDN 列表：当前候选读取失败后切换，错误自愈时只重建尚未失败的候选 */
+    private var lastVideoUrls: List<String> = emptyList()
+    private var lastAudioUrls: List<String> = emptyList()
+    /** 短期失败候选：只降优先级，不永久移除；成功 open 后自动移出 */
+    private val cdnFailedUrls = mutableSetOf<String>()
+    private val cdnLock = Any()
     /** 可恢复错误的自愈重试计数，播放恢复正常（READY 且正在播放）时清零 */
     private var errorRetryCount = 0
     /** 自愈最多尝试次数，避免对不可恢复错误死循环重试 */
     private val MAX_RECOVERABLE_RETRIES = 3
+    /** 自愈后需连续稳定播放这么久才清零重试计数，防止 play/pause 抖动绕过重试上限 */
+    private val RETRY_RESET_PLAY_DURATION_MS = 5_000L
     /** 自愈前短暂停顿，给 TV 帧率切换导致的 Surface 重建留出沉降时间 */
     private val RECOVERABLE_RETRY_DELAY_MS = 800L
     private val TAG = "ExoMediaPlayer"
@@ -107,6 +118,29 @@ class ExoMediaPlayer(
     /** 磁盘缓存（进程级单例，LRU 上限 1GB）：播放边播边缓存与暂停预取写入同一缓存，共享该上限 */
     private val cache = VideoCacheProvider.get(context)
 
+    /**
+     * 稳定缓存 key：B 站 DASH URL 的查询串含 auth_key/stime/deadline/upsig 等时效签名，
+     * 每次 playurl 刷新都会变；用完整 URL 做 key 会让同一媒体文件永远无法命中缓存。
+     * path（如 /upgcxcode/xx/yy/xxx-1-30080.m4s）唯一标识文件，跨签名/镜像 CDN 保持一致；
+     * 保留 qn 以区分清晰度（同 path 不同 qn 视为不同文件）。
+     */
+    private object StableCacheKeyFactory : CacheKeyFactory {
+        /** 供 [cachedFrontier] 等按 URL 反查缓存时使用，必须与 buildCacheKey 规则完全一致 */
+        fun keyFor(uri: Uri): String {
+            val path = uri.path?.takeIf { it.isNotBlank() } ?: return uri.toString()
+            val qn = uri.getQueryParameter("qn")
+            return if (qn.isNullOrBlank()) path else "$path?qn=$qn"
+        }
+
+        override fun buildCacheKey(dataSpec: DataSpec): String = keyFor(dataSpec.uri)
+    }
+
+    /** 当前缓存归属的视频稳定 key：仅切换到不同视频时才清空缓存 */
+    private var currentCacheIdentity: String? = null
+
+    /** 自愈后播放位置基线：只有稳定播放超过阈值才清零重试计数，防止 play/pause 抖动绕过上限 */
+    private var recoveryBaselinePosition = 0L
+
     /** 暂停预取的最大下载速率：默认 4 MB/s，避免占满带宽/eMMC，不抢占正在播放的流 */
     private val PREFETCH_MAX_BYTES_PER_SEC = 4L * 1024 * 1024
 
@@ -124,50 +158,70 @@ class ExoMediaPlayer(
      *
      * 与暂停预取写入【同一个】缓存：预取（CacheWriter）从 [cachedFrontier] 返回的字节前沿续写，
      * 二者因此自然衔接——暂停时接着播放已缓存的位置继续盘，恢复播放时优先读缓存。
-     * 限速只用在预取（见 [prefetchUpstreamFactory]），播放走全速共享客户端，不拖慢正在播放的流。
+     * 限速只用在预取（见 [prefetchThrottledFactory]），播放走全速共享客户端，不拖慢正在播放的流。
      *
      * 说明：早前为规避 eMMC 写饱和，这里曾用「只读」实现（构造函数传 cacheWriteDataSink = null）。
      * 现按需求恢复默认的边播边缓存，走 Factory DSL 并显式设置写数据槽即可。
      */
     @OptIn(UnstableApi::class)
-    private val dataSourceFactory: DataSource.Factory = CacheDataSource.Factory()
-        .setCache(cache)
-        .setUpstreamDataSourceFactory(upstreamFactory)
-        .setCacheWriteDataSinkFactory(CacheDataSink.Factory().setCache(cache))
-        .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
-        .setCacheKeyFactory(CacheKeyFactory.DEFAULT)
+    private fun playbackCacheDataSourceFactory(failoverFactory: DataSource.Factory): DataSource.Factory =
+        CacheDataSource.Factory()
+            .setCache(cache)
+            .setUpstreamDataSourceFactory(failoverFactory)
+            .setCacheWriteDataSinkFactory(CacheDataSink.Factory().setCache(cache))
+            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+            .setCacheKeyFactory(StableCacheKeyFactory)
 
     /** 预取取消标志：cancelPrefetch 置 true，预取上游每次 read 前检查，命中即抛异常中断读取 */
     @Volatile
     private var prefetchCanceled = false
 
-    /** 预取上游：限速 OkHttp 源 + 可取消包装（保证恢复播放/跳转时能立刻停住） */
+    /** 预取上游：限速 OkHttp 源（每个 CDN 候选各建一个实例） */
     @OptIn(UnstableApi::class)
-    private val prefetchUpstreamFactory: DataSource.Factory = DataSource.Factory {
-        CancellableDataSource(
-            OkHttpDataSource.Factory(
-                OkHttpUtil.getThrottledClient(context, PREFETCH_MAX_BYTES_PER_SEC)
-            ).apply {
-                options.userAgent?.let { setUserAgent(it) }
-                options.referer?.let { setDefaultRequestProperties(mapOf("referer" to it)) }
-            }.createDataSource()
-        ) { prefetchCanceled }
+    private val prefetchThrottledFactory: DataSource.Factory = DataSource.Factory {
+        OkHttpDataSource.Factory(
+            OkHttpUtil.getThrottledClient(context, PREFETCH_MAX_BYTES_PER_SEC)
+        ).apply {
+            options.userAgent?.let { setUserAgent(it) }
+            options.referer?.let { setDefaultRequestProperties(mapOf("referer" to it)) }
+        }.createDataSource()
     }
 
-    /** 预取专用可写缓存数据源：带写数据槽，让 CacheWriter 把后续段写入磁盘缓存；
-     * 上游使用限速客户端，避免占满带宽/eMMC；读取时命中已缓存段则直接复用。
+    /**
+     * 预取专用可写缓存数据源：带写数据槽，让 CacheWriter 把后续段写入磁盘缓存。
      *
-     * 上游再包一层 [CancellableDataSource]：`CacheWriter.cache()` 只在“块”之间检查取消标志，
-     * 而我们的 DataSpec.length = -1（读到末尾），一整块就是整个剩余文件，
-     * 只靠 `cacheWriter.cancel()` 根本停不下来（实测恢复播放后仍以 ~2MB/s 继续写到 EOF）。 */
+     * 上游链：CancellableDataSource → CdnFailoverDataSource → 限速 OkHttp。
+     * - [CdnFailoverDataSource] 让暂停预取也能在单节点断流时切到备用 CDN（此前只能重试同一节点）。
+     * - [CancellableDataSource] 必须在**最外层**：取消标志先于 failover 的 read 检查，
+     *   否则 "prefetch canceled" 会被当成 CDN 故障，取消时白切一遍所有候选。
+     *   `CacheWriter.cache()` 只在块之间检查取消，而 DataSpec.length=-1 一整块就是剩余文件，
+     *   只靠 `cacheWriter.cancel()` 停不下来，必须靠这层在每次 read 前拦截。
+     */
     @OptIn(UnstableApi::class)
-    private val prefetchCacheDataSource: CacheDataSource =
-        CacheDataSource.Factory()
+    private fun prefetchCacheDataSource(isVideo: Boolean): CacheDataSource {
+        val failoverFactory = DataSource.Factory {
+            CancellableDataSource(
+                CdnFailoverDataSource(
+                    upstreamFactory = prefetchThrottledFactory,
+                    urls = { if (isVideo) currentVideoUrls() else currentAudioUrls() },
+                    onCandidateSelected = { url ->
+                        Log.i(TAG, "预取 CDN ${if (isVideo) "video" else "audio"} 使用 ${cdnHost(url)}")
+                    },
+                    onCandidateFailed = { url ->
+                        Log.w(TAG, "预取 CDN 候选失败，降低优先级：${cdnHost(url)}")
+                        markCdnFailed(url)
+                    }
+                )
+            ) { prefetchCanceled }
+        }
+        return CacheDataSource.Factory()
             .setCache(cache)
-            .setUpstreamDataSourceFactory(prefetchUpstreamFactory)
+            .setUpstreamDataSourceFactory(failoverFactory)
             .setCacheWriteDataSinkFactory(CacheDataSink.Factory().setCache(cache))
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+            .setCacheKeyFactory(StableCacheKeyFactory)
             .createDataSource()
+    }
 
     /** 预取专用单线程后台执行器，线程优先级设为 BACKGROUND（10）：与播放解码/UI 不在同一优先级，
      * 不抢占用户输入与播放流畅度。 */
@@ -292,16 +346,37 @@ class ExoMediaPlayer(
 
     @OptIn(UnstableApi::class)
     override fun playUrl(videoUrl: String?, audioUrl: String?) {
-        // 换视频：先停掉上一部的预取，并清空磁盘缓存——缓存区只保留当前播放视频的内容。
-        // 清空排在预取线程上执行（与预取任务天然串行），既不阻塞主线程也不抢用户输入。
+        playUrls(listOfNotNull(videoUrl), listOfNotNull(audioUrl))
+    }
+
+    @OptIn(UnstableApi::class)
+    override fun playUrls(videoUrls: List<String>, audioUrls: List<String>) {
+        // 换视频：先停掉上一部的预取。缓存区只保留当前播放视频的内容，
+        // 但用【稳定 key】判断是否真的换了视频：同一视频签名刷新后 path 不变，
+        // 不再无谓清空，退出重进可直接命中上次的缓存。
         cancelPrefetch()
         mainHandler.removeCallbacks(prefetchRestart)
         // 新视频尚未出画面：在首帧渲染前不再允许触发预取写入
         firstFrameRendered = false
-        clearCacheAsync()
-        lastVideoUrl = videoUrl
-        lastAudioUrl = audioUrl
-        mMediaSource = buildMediaSource(videoUrl, audioUrl)
+        val normalizedVideoUrls = videoUrls.filter { it.isNotBlank() }.distinct()
+        val cacheIdentity = normalizedVideoUrls.firstOrNull()
+            ?.let { StableCacheKeyFactory.keyFor(Uri.parse(it)) } ?: ""
+        if (cacheIdentity != currentCacheIdentity) {
+            currentCacheIdentity = cacheIdentity
+            // 清空排在预取线程上执行（与预取任务天然串行），既不阻塞主线程也不抢用户输入。
+            clearCacheAsync()
+        }
+        synchronized(cdnLock) {
+            lastVideoUrls = normalizedVideoUrls
+            lastAudioUrls = audioUrls.filter { it.isNotBlank() }.distinct()
+            lastVideoUrl = lastVideoUrls.firstOrNull()
+            lastAudioUrl = lastAudioUrls.firstOrNull()
+            // 新视频的 CDN 健康状态独立计算
+            cdnFailedUrls.clear()
+        }
+        errorRetryCount = 0
+        recoveryBaselinePosition = 0L
+        mMediaSource = buildMediaSource(lastVideoUrls, lastAudioUrls)
     }
 
     /** 异步清空磁盘缓存：post 到单线程预取执行器，保证“先清空、后预取”的顺序 */
@@ -324,7 +399,7 @@ class ExoMediaPlayer(
      * MediaSource 实例只能 prepare 一次，自愈时必须用新实例重建，否则 ExoPlayer 会复用失败。
      */
     @OptIn(UnstableApi::class)
-    private fun buildMediaSource(videoUrl: String?, audioUrl: String?): MediaSource {
+    private fun buildMediaSource(videoUrls: List<String>, audioUrls: List<String>): MediaSource {
         // MStar / Realtek 等平台的 AV1 解码器注册的是私有 mime video/av1，
         // 需要重写视频轨 mime 才能被 ExoPlayer 找到，见 Av1MimeRewriteExtractorsFactory
         val extractorsFactory = if (options.enableAv1MimeRewrite) {
@@ -332,17 +407,79 @@ class ExoMediaPlayer(
         } else {
             DefaultExtractorsFactory()
         }
-        val mediaSourceFactory = ProgressiveMediaSource.Factory(dataSourceFactory, extractorsFactory)
-        val videoMediaSource = videoUrl?.let {
-            mediaSourceFactory.createMediaSource(MediaItem.fromUri(it))
-        }
-        val audioMediaSource = audioUrl?.let {
-            mediaSourceFactory.createMediaSource(MediaItem.fromUri(it))
-        }
+        val videoMediaSource = buildTrackMediaSource(videoUrls, extractorsFactory, isVideo = true)
+        val audioMediaSource = buildTrackMediaSource(audioUrls, extractorsFactory, isVideo = false)
 
         val mediaSources = listOfNotNull(videoMediaSource, audioMediaSource)
         return MergingMediaSource(*mediaSources.toTypedArray())
     }
+
+    @OptIn(UnstableApi::class)
+    private fun buildTrackMediaSource(
+        urls: List<String>,
+        extractorsFactory: ExtractorsFactory,
+        isVideo: Boolean
+    ): MediaSource? {
+        val primaryUrl = urls.firstOrNull() ?: return null
+        val failoverFactory = DataSource.Factory {
+            CdnFailoverDataSource(
+                upstreamFactory = upstreamFactory,
+                // 每次新建 DataSource 都读取最新候选顺序：失败过的节点排在最后，
+                // 避免后续 seek/重载先打到坏节点，但候选列表永不为空
+                urls = { if (isVideo) currentVideoUrls() else currentAudioUrls() },
+                onCandidateSelected = { url ->
+                    if (isVideo) {
+                        lastVideoUrl = url
+                        markCdnSelected(url)
+                    } else {
+                        lastAudioUrl = url
+                        markCdnSelected(url)
+                    }
+                    Log.i(TAG, "CDN ${if (isVideo) "video" else "audio"} 使用 ${cdnHost(url)}")
+                },
+                onCandidateFailed = { url -> markCdnFailed(url) }
+            )
+        }
+        val cacheFactory = playbackCacheDataSourceFactory(failoverFactory)
+        return ProgressiveMediaSource.Factory(cacheFactory, extractorsFactory)
+            .createMediaSource(MediaItem.fromUri(primaryUrl))
+    }
+
+    /**
+     * 标记失败候选：只降低优先级，不永久移除。
+     * 快进/快退会频繁取消在途读；如果把偶发 IO 错误的候选直接删掉，
+     * 候选列表很快会被清空，后续 seek 会立刻抛 "All CDN candidates failed"。
+     */
+    private fun markCdnFailed(url: String) {
+        Log.w(TAG, "CDN 候选失败，降低优先级：${cdnHost(url)}")
+        synchronized(cdnLock) {
+            cdnFailedUrls.add(url)
+        }
+    }
+
+    /** 候选成功 open 后恢复其优先级（它不是永久坏节点） */
+    private fun markCdnSelected(url: String) {
+        synchronized(cdnLock) {
+            cdnFailedUrls.remove(url)
+        }
+    }
+
+    /** 候选顺序：未失败节点在前，失败节点最后兜底；列表不会被清空 */
+    private fun orderedVideoUrls(): List<String> = synchronized(cdnLock) {
+        lastVideoUrls.filterNot { it in cdnFailedUrls } +
+                lastVideoUrls.filter { it in cdnFailedUrls }
+    }
+
+    private fun orderedAudioUrls(): List<String> = synchronized(cdnLock) {
+        lastAudioUrls.filterNot { it in cdnFailedUrls } +
+                lastAudioUrls.filter { it in cdnFailedUrls }
+    }
+
+    private fun currentVideoUrls(): List<String> = orderedVideoUrls()
+
+    private fun currentAudioUrls(): List<String> = orderedAudioUrls()
+
+    private fun cdnHost(url: String): String = Uri.parse(url).host ?: "unknown"
 
     @OptIn(UnstableApi::class)
     override fun prepare() {
@@ -364,7 +501,15 @@ class ExoMediaPlayer(
         av1FallbackJob = mainScope.launch {
             delay(AV1_DECODE_CHECK_DELAY_MS)
             val player = mPlayer ?: return@launch
-            // 只在音频已正常播放时才判定失败，避免网络缓冲慢被误判
+            // 只在实际播放 AV1 轨时才兜底。enableAv1MimeRewrite 是按设备全局开启的
+            // （MStar/Realtek 等），但当前视频可能是 H.264/HEVC；若开局网络慢导致首帧
+            // 晚于检测窗口，不能被误判为 AV1 解码失败而强制切编码、重启播放
+            // ——那正是"开局卡住、快进后反而恢复"的表现。
+            val videoMime = player.videoFormat?.sampleMimeType.orEmpty()
+            if (!videoMime.contains("av1", ignoreCase = true) &&
+                !videoMime.contains("av01", ignoreCase = true)
+            ) return@launch
+            // 只在已 READY 且应播放时才判定失败，避免网络缓冲慢被误判
             if (!av1FirstFrameRendered &&
                 player.playbackState == Player.STATE_READY &&
                 player.playWhenReady
@@ -397,7 +542,9 @@ class ExoMediaPlayer(
     }
 
     override fun reset() {
-        TODO("Not yet implemented")
+        // 无额外状态需要单独清理：stop() 已让 ExoPlayer 回到 IDLE 并停掉暂停预取。
+        // 此前是 TODO，一旦被调用就抛 NotImplementedError 崩溃。
+        stop()
     }
 
     override val isPlaying: Boolean
@@ -462,7 +609,8 @@ class ExoMediaPlayer(
      */
     private fun cachedFrontier(url: String): Long {
         return try {
-            cache.getCachedSpans(url)
+            // 必须与 CacheDataSource 写入时同一套 key 规则（剥离签名），否则永远查不到
+            cache.getCachedSpans(StableCacheKeyFactory.keyFor(Uri.parse(url)))
                 .filter { it.length > 0 }
                 .maxOfOrNull { it.position + it.length } ?: 0L
         } catch (_: Exception) {
@@ -498,10 +646,10 @@ class ExoMediaPlayer(
         Log.i(TAG, "暂停预取启动：videoStart=${videoStart}B audioStart=${audioStart}B")
         prefetchJob = CoroutineScope(prefetchDispatcher).launch {
             try {
-                var result = prefetchUrl(videoUrl, videoStart)
+                var result = prefetchUrl(videoUrl, videoStart, isVideo = true)
                 // 视频段没有触发“空间满”时，再尝试缓存音频段；任一段满即视为整体满
                 if (result == VideoPlayerCacheState.Done && audioUrl != null && audioStart != null) {
-                    result = prefetchUrl(audioUrl, audioStart)
+                    result = prefetchUrl(audioUrl, audioStart, isVideo = false)
                 }
                 // 只有本次预取仍是最新任务时才落状态，避免恢复播放（cancelPrefetch）后又被覆盖
                 if (prefetchGeneration == generation) {
@@ -532,7 +680,7 @@ class ExoMediaPlayer(
      * 且“空间满”主动 cancel 触发的异常必须判为 Full 而非误报。
      */
     @OptIn(UnstableApi::class)
-    private fun prefetchUrl(url: String, startByte: Long): VideoPlayerCacheState {
+    private fun prefetchUrl(url: String, startByte: Long, isVideo: Boolean): VideoPlayerCacheState {
         // -1L 即 LENGTH_UNSET：读到末尾。单位是字节，绝非毫秒。
         val dataSpec = DataSpec.Builder()
             .setUri(url)
@@ -572,7 +720,7 @@ class ExoMediaPlayer(
         var attempt = 0
         while (attempt <= PREFETCH_MAX_RETRIES) {
             attempt++
-            val writer = CacheWriter(prefetchCacheDataSource, dataSpec, null, progressListener)
+            val writer = CacheWriter(prefetchCacheDataSource(isVideo), dataSpec, null, progressListener)
             cacheWriter = writer
             val canceled = try {
                 writer.cache()
@@ -662,9 +810,12 @@ class ExoMediaPlayer(
 
     override fun onIsPlayingChanged(isPlaying: Boolean) {
         if (isPlaying) {
-            // 真正恢复播放，重置自愈计数，允许后续错误再次自愈；同时停止暂停预取
+            // 真正恢复播放：停止暂停预取。错误计数仅在自愈后稳定播放超过阈值时才清零，
+            // 否则 play→pause 抖动即可清零，MAX_RECOVERABLE_RETRIES 形同虚设。
             cancelPrefetch()
-            errorRetryCount = 0
+            if (currentPosition - recoveryBaselinePosition >= RETRY_RESET_PLAY_DURATION_MS) {
+                errorRetryCount = 0
+            }
             mPlayerEventListener?.onPlay()
         } else {
             mPlayerEventListener?.onPause()
@@ -686,7 +837,9 @@ class ExoMediaPlayer(
                 time: ${currentPosition.formatHourMinSec()} / ${duration.formatHourMinSec()}
                 buffered: $bufferedPercentage%
                 resolution: ${mPlayer?.videoSize?.width} x ${mPlayer?.videoSize?.height}
-                audio: ${mPlayer?.audioFormat?.bitrate ?: 0} kbps
+                audio: ${(mPlayer?.audioFormat?.bitrate ?: 0) / 1000} kbps
+                video cdn: ${lastVideoUrl?.let(::cdnHost) ?: "null"}
+                audio cdn: ${lastAudioUrl?.let(::cdnHost) ?: "null"}
                 video codec: ${mPlayer?.videoFormat?.sampleMimeType ?: "null"}
                 audio codec: ${mPlayer?.audioFormat?.sampleMimeType ?: "null"} (${getAudioRendererName()})
             """.trimIndent()
@@ -713,19 +866,32 @@ class ExoMediaPlayer(
     // 编解码器资源忙/初始化失败等）尝试原地自愈：重建媒体源并从出错位置续播，
     // 避免播放器变成死态后被迫退出播放页。自愈次数耗尽或错误不可恢复才转发上层。
     override fun onPlayerError(error: PlaybackException) {
+        val remainingVideoUrls = synchronized(cdnLock) { lastVideoUrls.toList() }
+        val remainingAudioUrls = synchronized(cdnLock) { lastAudioUrls.toList() }
+        // 所有 CDN 候选均已失败：继续重建只会重复请求坏节点，直接向上层报错
+        if (remainingVideoUrls.isEmpty()) {
+            mPlayerEventListener?.onError(error)
+            return
+        }
         if (isRecoverable(error) && errorRetryCount < MAX_RECOVERABLE_RETRIES) {
             errorRetryCount++
             val resumePos = currentPosition
+            // 重置计数基线：自愈后必须稳定播放超过阈值才允许再次清零重试计数
+            recoveryBaselinePosition = resumePos
             Log.w(TAG, "播放错误自愈 #$errorRetryCount (code=${error.errorCode}, ${error.message})，重建媒体源续播 @${resumePos}ms")
             mainScope.launch {
                 delay(RECOVERABLE_RETRY_DELAY_MS)
-                val player = mPlayer ?: return@launch
-                val rebuilt = buildMediaSource(lastVideoUrl, lastAudioUrl)
+                if (mPlayer == null) return@launch
+                val rebuilt = buildMediaSource(remainingVideoUrls, remainingAudioUrls)
                 mMediaSource = rebuilt
+                // 新媒体源尚未渲染首帧：重置门闩，避免自愈期间的 pause() 误触发预取写入
+                firstFrameRendered = false
                 try {
-                    // 复用同一 ExoPlayer 实例（保留 Surface），重建媒体源续播
-                    player.setMediaSource(rebuilt)
-                    player.prepare()
+                    // 必须复用自身的 prepare() 而非 player.prepare()：前者会重调度 AV1 首帧
+                    // 检测协程并重置 av1FirstFrameRendered。若直接调 player.prepare()，
+                    // 自愈发生在 AV1 检测窗口内时旧协程仍按旧源判定，解码兜底会失效。
+                    prepare()
+                    val player = mPlayer ?: return@launch
                     player.seekTo(resumePos)
                     player.playWhenReady = true
                     player.play()
@@ -794,6 +960,169 @@ class ExoMediaPlayer(
                 .coerceAtMost(80L * 1024 * 1024)
                 .coerceAtLeast(15L * 1024 * 1024)
                 .toInt()
+    }
+}
+
+/**
+ * 视频/音频轨的 CDN failover 数据源。
+ *
+ * B 站 DASH 返回的 baseUrl/backUrl 指向不同 CDN，但内容相同。默认播放器只会请求第一个；
+ * 本实现在当前节点 open/read 出现 IO 错误时切换下一个候选，并从**已成功读取的字节位置**
+ * 继续请求，避免从头下载或丢失续播位置。只有全部候选都失败才把异常交给 ExoPlayer。
+ */
+@OptIn(UnstableApi::class)
+private class CdnFailoverDataSource(
+    private val upstreamFactory: DataSource.Factory,
+    private val urls: () -> List<String>,
+    private val onCandidateSelected: (String) -> Unit,
+    private val onCandidateFailed: (String) -> Unit
+) : BaseDataSource(true) {
+    private var upstream: DataSource? = null
+    private var originalSpec: DataSpec? = null
+    /** 本次 open 已尝试过的 URL：DataSource 可能被复用，必须在每次 open 重置 */
+    private val attemptedUrls = mutableSetOf<String>()
+    /** 当前实际使用的候选 URL：读取中断时标记它失败 */
+    private var currentUrl: String? = null
+    private var bytesRead = 0L
+    /** BaseDataSource 要求 close 时只能结束已 open 的传输，否则可能触发断言异常 */
+    private var opened = false
+    /** ExoPlayer 在 seek/停止时会 close 在途 DataSource；此时 read 的 IOException 是取消，不是 CDN 故障 */
+    @Volatile
+    private var closed = false
+
+    override fun open(dataSpec: DataSpec): Long {
+        originalSpec = dataSpec
+        bytesRead = 0L
+        closed = false
+        // CacheDataSource 会复用同一个 upstream DataSource；这里必须按“本次 open”重置状态，
+        // 否则连续 seek 会让候选游标累积到末尾，后续每次打开都直接报 All CDN candidates failed。
+        attemptedUrls.clear()
+        currentUrl = null
+        val openedSource = connectNext(dataSpec)
+        upstream = openedSource.source
+        transferInitializing(dataSpec)
+        transferStarted(dataSpec)
+        opened = true
+        return openedSource.length
+    }
+
+    private var connectedSpec: DataSpec? = null
+
+    private data class OpenedSource(val source: DataSource, val length: Long)
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        // 切源后必须循环重试：备用节点紧接着也读坏时，继续尝试下一个候选，
+        // 而不是让单次 read 的异常直接冒泡到 ExoPlayer（旧实现只重试一次）。
+        while (true) {
+            val source = upstream ?: throw IOException("CDN data source is not open")
+            val read = try {
+                source.read(buffer, offset, length)
+            } catch (error: IOException) {
+                // seek/停止时 ExoPlayer 会先 close 当前 DataSource；随后 read 抛出的 IOException
+                // 是取消信号。绝不能把取消当成 CDN 故障去切节点/标记失败，
+                // 否则快进快退时会很快把候选全部标坏并抛 "All CDN candidates failed"。
+                if (closed) throw error
+                Log.w("ExoMediaPlayer", "CDN 读取中断，尝试切换：${error.message}")
+                // 当前候选确实读坏了：降优先级，并阻止本次 open 再回到它
+                currentUrl?.let { failedUrl ->
+                    attemptedUrls.add(failedUrl)
+                    onCandidateFailed(failedUrl)
+                }
+                val spec = originalSpec ?: throw error
+                val resumeSpec = spec.buildUpon().apply {
+                    // 续传起点用字节前沿；bytesRead 累计所有已成功读取的字节（含前几次切源）
+                    setPosition(spec.position + bytesRead)
+                    if (spec.length != C.LENGTH_UNSET.toLong()) {
+                        setLength((spec.length - bytesRead).coerceAtLeast(0L))
+                    }
+                }.build()
+                try {
+                    source.close()
+                } catch (_: Exception) {
+                    // 关闭旧连接失败不影响切换
+                }
+                upstream = null
+                // 把读取异常作为 cause 传入：没有备用节点时仍能报出真实网络错误
+                val replacement = connectNext(resumeSpec, error)
+                if (closed) {
+                    runCatching { replacement.source.close() }
+                    throw error
+                }
+                upstream = replacement.source
+                // 对 ExoPlayer 仍是同一次 open，不重复 transferInitializing/Started；
+                // 新源读取的字节继续计入本次传输。回到循环顶部用新源重试，
+                // 若它紧接着也失败，会再次走本分支切到下一个候选，直到候选耗尽。
+                continue
+            }
+            if (read != C.RESULT_END_OF_INPUT) {
+                bytesRead += read
+                // 遵循 BaseDataSource 契约上报字节数：切源后的读取同样计入本次传输，
+                // 保证 transfer 统计与实际消费的字节一致（带宽估算/缓存 span 不偏差）。
+                bytesTransferred(read)
+            }
+            return read
+        }
+    }
+
+    /**
+     * 依次尝试本次 open 尚未使用过的 CDN。
+     *
+     * 这里用 [attemptedUrls] 而不是单调的 candidateIndex，因为 [urls] 的顺序会在失败后被调整，
+     * 且同一个 DataSource 会被 CacheDataSource 跨多次 open 复用。
+     */
+    private fun connectNext(dataSpec: DataSpec, startError: IOException? = null): OpenedSource {
+        var lastError = startError
+        val candidates = urls().filterNot { it in attemptedUrls }
+        for (url in candidates) {
+            // 外部已取消本次加载（seek/停止）：立即退出，不要继续尝试或标记后续候选失败
+            if (closed) {
+                throw IOException("CDN load canceled", lastError)
+            }
+            attemptedUrls.add(url)
+            val candidateSpec = dataSpec.buildUpon().setUri(Uri.parse(url)).build()
+            val source = upstreamFactory.createDataSource()
+            connectedSpec = candidateSpec
+            try {
+                val length = source.open(candidateSpec)
+                if (closed) {
+                    runCatching { source.close() }
+                    throw IOException("CDN load canceled")
+                }
+                currentUrl = url
+                onCandidateSelected(url)
+                return OpenedSource(source, length)
+            } catch (error: IOException) {
+                lastError = error
+                try {
+                    source.close()
+                } catch (_: Exception) {
+                    // 忽略关闭异常，继续尝试下一个节点
+                }
+                if (!closed) {
+                    onCandidateFailed(url)
+                    Log.w("ExoMediaPlayer", "CDN open 失败：${Uri.parse(url).host}", error)
+                }
+            }
+        }
+        // startError 是 read() 已读坏当前节点时的原始异常；无备用节点时也要保留真实 cause
+        throw IOException("All CDN candidates failed", lastError)
+    }
+
+    override fun getUri(): Uri? = connectedSpec?.uri ?: upstream?.uri
+
+    override fun close() {
+        closed = true
+        val source = upstream
+        upstream = null
+        connectedSpec = null
+        try {
+            source?.close()
+        } finally {
+            if (opened) {
+                opened = false
+                transferEnded()
+            }
+        }
     }
 }
 
